@@ -600,9 +600,34 @@ async function confirmPdf(url) {
   return true;
 }
 
+/**
+ * The redirect only happens once the PDF has loaded, so the PDF's own URL
+ * stays in the tab's history right behind the viewer. Back lands on it and
+ * would bounce straight into the viewer again, trapping the reader. So each
+ * tab remembers which PDF it last showed in the viewer, and coming back to
+ * that same PDF steps over it instead. Session storage, because the worker is
+ * usually asleep by the time the reader presses Back.
+ */
+const viewingKey = (tabId) => `viewing:${tabId}`;
+
+/** The PDF a viewer URL is showing, or null for any other URL. */
+function viewedFile(url) {
+  if (!url.startsWith(chrome.runtime.getURL(VIEWER_PATH))) return null;
+  return new URL(url).searchParams.get('file');
+}
+
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   const url = changeInfo.url;
-  if (!url || url.startsWith('chrome-extension:')) return;
+  if (!url) return;
+  const key = viewingKey(tabId);
+  const file = viewedFile(url);
+  if (file) {
+    chrome.storage.session.set({ [key]: file });
+    return;
+  }
+  if (url.startsWith('chrome-extension:')) return;
+  const { [key]: viewing } = await chrome.storage.session.get(key);
+  if (viewing) chrome.storage.session.remove(key);
   if (bypass.get(tabId) === url) {
     bypass.delete(tabId);
     return;
@@ -611,6 +636,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   if (!verdict) return;
   const settings = await getSettings();
   if (!settings.pdfViewer) return;
+  if (url === viewing) {
+    // Back out of the viewer: skip the original too. If nothing is behind it
+    // (the PDF opened in a new tab), the original is what Back leads to.
+    chrome.tabs.goBack(tabId).catch(() => {});
+    return;
+  }
   if (verdict === 'probable' && !(await confirmPdf(url))) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   // The user may have navigated on during the HEAD check.
@@ -620,7 +651,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   chrome.tabs.update(tabId, { url: viewerUrl(url) }).catch(() => {});
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => bypass.delete(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => {
+  bypass.delete(tabId);
+  chrome.storage.session.remove(viewingKey(tabId));
+});
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'open-original' && _sender.tab?.id) {

@@ -689,6 +689,39 @@ async function targets() {
   check('a non-PDF /pdf/ URL is left alone', decoyUrl.startsWith(notPdf), decoyUrl.slice(0, 60));
   await fetch(`http://127.0.0.1:${PORT}/json/close/${decoy.id}`);
 
+  // Back from the viewer returns to the page the PDF was opened from, not the PDF again
+  const linking = `http://localhost:${SITE_PORT}/`;
+  const backTab = await fetch(`http://127.0.0.1:${PORT}/json/new?${linking}`, { method: 'PUT' }).then((r) => r.json());
+  const backPage = await CDP.connect(backTab.webSocketDebuggerUrl);
+  await backPage.send('Page.enable');
+  await sleep(800);
+  // A real click: Chrome's Back skips pages that navigated away without a user gesture.
+  const followLink = () => backPage.send('Runtime.evaluate', {
+    expression: `location.href = ${JSON.stringify(pdfUrl)}`, userGesture: true
+  });
+  await followLink();
+  const tabUrl = async () => ((await targets()).find((t) => t.id === backTab.id) || {}).url || '';
+  let inViewer = false;
+  for (let i = 0; i < 60 && !inViewer; i++) {
+    await sleep(200);
+    inViewer = (await tabUrl()).includes(`${loaded.id}/viewer/viewer.html`);
+  }
+  const trail = await backPage.send('Page.getNavigationHistory');
+  await backPage.send('Page.navigateToHistoryEntry', { entryId: trail.entries[trail.currentIndex - 1].id });
+  await sleep(2500);
+  const landed = await tabUrl();
+  check('Back from the viewer returns to the linking page', inViewer && landed === linking,
+    JSON.stringify({ inViewer, landed: landed.slice(0, 60) }));
+  await followLink();
+  let inViewerAgain = false;
+  for (let i = 0; i < 60 && !inViewerAgain; i++) {
+    await sleep(200);
+    inViewerAgain = (await tabUrl()).includes(`${loaded.id}/viewer/viewer.html`);
+  }
+  check('following the PDF link again opens the viewer again', inViewerAgain, (await tabUrl()).slice(0, 60));
+  backPage.ws.close();
+  await fetch(`http://127.0.0.1:${PORT}/json/close/${backTab.id}`);
+
   // error path: no key
   await sw.eval(`chrome.storage.local.set({ settings: { provider: 'anthropic', keys: { anthropic: '' }, models: { anthropic: 'claude-opus-5' }, effort: 'medium', bubbleEnabled: true, autoHighlight: false } })`);
   await sleep(300);
