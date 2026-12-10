@@ -280,7 +280,23 @@ function wireChrome() {
   );
 }
 
-function handleLoadError(error) {
+/**
+ * Where the PDF's bytes actually live. A GitHub /blob/ URL ends in .pdf but is
+ * GitHub's own HTML file viewer; its /raw/ twin redirects to the file itself.
+ */
+function pdfSource(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname !== 'github.com') return url;
+    parsed.pathname = parsed.pathname.replace(/^(\/[^/]+\/[^/]+)\/blob\//, '$1/raw/');
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    return url;
+  }
+}
+
+async function handleLoadError(error) {
   const message = String(error?.message || error);
   const isFile = fileUrl.startsWith('file:');
   if (isFile) {
@@ -297,11 +313,19 @@ function handleLoadError(error) {
   } catch {
     /* not a URL */
   }
+  // Only blame site access when the extension really lacks it; otherwise the
+  // server answered, just not with a PDF.
+  const blocked = origin && !(await chrome.permissions.contains({ origins: [`${origin}/*`] }).catch(() => false));
+  const reason = blocked
+    ? ` — the extension may not have access to ${origin}.`
+    : error?.name === 'InvalidPDFException'
+      ? ' — this address served a web page or other file, not the PDF itself.'
+      : '';
   notice(
     'Could not load this PDF',
-    `${message}${origin ? ` — the extension may not have access to ${origin}.` : ''}`,
+    `${message}${reason}`,
     [
-      origin && {
+      blocked && {
         label: `Grant access to ${origin}`,
         primary: true,
         onClick: async () => {
@@ -332,7 +356,7 @@ async function main() {
   wireChrome();
 
   try {
-    state.doc = await pdfjs.getDocument({ url: fileUrl }).promise;
+    state.doc = await pdfjs.getDocument({ url: pdfSource(fileUrl) }).promise;
   } catch (error) {
     handleLoadError(error);
     return;
